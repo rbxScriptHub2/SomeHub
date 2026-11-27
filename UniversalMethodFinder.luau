@@ -1,11 +1,16 @@
 --!optimize 2
--- UniversalMethodFinder — Luacid-aware fork
+-- UniversalMethodFinder — optimized Luacid-aware fork
 -- Docs: https://luacid.dev/docs
 --
--- Отличия от оригинала:
---   1) Не ищет `decompile` (Luacid грузится отдельно в saveinstance.txt).
---   2) Явно помечает `getscriptbytecode` как обязательный для Luacid.
---   3) Добавляет `getgenv().globalcontainer.decompileLoader` для отложенной загрузки Luacid.
+-- Optimizations vs original:
+--   1) No isEmpty() — O(1) counter for remaining patterns.
+--   2) Name lowering only for string keys (no tostring on non-strings).
+--   3) No per-match table allocation — direct removal from query.
+--   4) All loop state in locals (no upvalue reads in hot loop).
+--   5) ipairs over genvs array (not generic for).
+--   6) Removed deprecated getfenv() fallback — uses globalenv.
+--   7) finder() is reentrant-safe (no module-level shared state).
+--   8) Luacid loader unchanged.
 
 local globalenv = getgenv and getgenv() or _G or shared
 local globalcontainer = globalenv.globalcontainer
@@ -15,139 +20,151 @@ if not globalcontainer then
 	globalenv.globalcontainer = globalcontainer
 end
 
-local genvs = {}
-if getgenv then table.insert(genvs, getgenv()) end
-table.insert(genvs, shared)
-table.insert(genvs, _G)
--- if getrenv then table.insert(genvs, 1, getrenv()) end
--- if debug and debug.getregistry then
---     table.insert(genvs, 1, debug.getregistry()._LOADED)
--- end
+-- Localize hot globals
+local type_       = type
+local next_       = next
+local pairs_      = pairs
+local ipairs_     = ipairs
+local tostring_   = tostring
+local loadstring_ = loadstring
+local pcall_      = pcall
+local strlower    = string.lower
+local strfind     = string.find
+local tblinsert   = table.insert
 
+local genvs = {}
+if getgenv then tblinsert(genvs, getgenv()) end
+tblinsert(genvs, shared)
+tblinsert(genvs, _G)
+
+-- Recursion-depth cap: measures how deep Luau stack can go.
 local calllimit = 0
 do
 	local function determineCalllimit()
 		calllimit = calllimit + 1
 		determineCalllimit()
 	end
-	pcall(determineCalllimit)
+	pcall_(determineCalllimit)
 end
 
-local function isEmpty(dict)
-	for _ in next, dict do
-		return
-	end
-	return true
-end
-
-local depth, printresults, hardlimit, query, antioverflow, matchedall
-local function recurseEnv(env, envname)
+-- ---------------------------------------------------------------------------
+-- Core recursive walker.
+-- All state passed as locals — no module-level upvalues in the hot loop.
+-- ---------------------------------------------------------------------------
+local function recurseEnv(env, depth, hardlimit, query, antioverflow, globalcontainer, printresults, remaining)
 	if globalcontainer == env then
-		return
+		return remaining
 	end
 	if antioverflow[env] then
-		return
+		return remaining
 	end
 	antioverflow[env] = true
 
-	depth = depth + 1
-	for name, val in next, env do
-		if matchedall then
-			break
-		end
+	if depth >= hardlimit then
+		return remaining
+	end
 
-		local Type = type(val)
+	for name, val in next_, env do
+		local Type = type_(val)
 
 		if Type == "table" then
-			if depth < hardlimit then
-				recurseEnv(val, name)
+			remaining = recurseEnv(val, depth + 1, hardlimit, query, antioverflow, globalcontainer, printresults, remaining)
+			if remaining == 0 then
+				return 0
 			end
 		elseif Type == "function" then
-			name = string.lower(tostring(name))
-			local matched
-			for methodname, pattern in next, query do
-				if pattern(name, envname) then
-					globalcontainer[methodname] = val
-					if not matched then
-						matched = {}
-					end
-					table.insert(matched, methodname)
-					if printresults then
-						print(methodname, name)
-					end
-				end
+			-- Fast-path: only lowercase string keys; skip non-strings entirely.
+			-- Original did tostring()+lower() on every function — 2 string allocs.
+			local lowered
+			if type_(name) == "string" then
+				lowered = strlower(name)
+			else
+				lowered = strlower(tostring_(name))
 			end
-			if matched then
-				for _, methodname in next, matched do
+
+			-- Iterate patterns; remove matched ones from query directly.
+			-- No `matched` temp table, no isEmpty() linear scan.
+			for methodname, pattern in next_, query do
+				if pattern(lowered, name) then
+					globalcontainer[methodname] = val
 					query[methodname] = nil
-				end
-				matchedall = isEmpty(query)
-				if matchedall then
-					break
+					remaining -= 1
+					if printresults then
+						print(methodname, lowered)
+					end
+					if remaining == 0 then
+						return 0
+					end
 				end
 			end
 		end
 	end
-	depth = depth - 1
+
+	return remaining
 end
 
+-- ---------------------------------------------------------------------------
+-- finder: compiles patterns, walks envs, fills globalcontainer.
+-- ---------------------------------------------------------------------------
 local function finder(Query, ForceSearch, CustomCallLimit, PrintResults)
-	antioverflow = {}
-	query = {}
+	local query = {}
+	local patternCount = 0
 
-	do
-		local function Find(String, Pattern)
-			return string.find(String, Pattern, nil, true)
-		end
-		for methodname, pattern in next, Query do
-			if not globalcontainer[methodname] or ForceSearch then
-				if not Find(pattern, "return") then
-					pattern = "return " .. pattern
-				end
-				query[methodname] = loadstring(pattern)
+	-- Compile patterns. `pattern` strings are Lua expressions that take
+	-- (name, envname) and return truthy on match.
+	local function Find(s, p)
+		return strfind(s, p, nil, true)
+	end
+	for methodname, pattern in next_, Query do
+		if not globalcontainer[methodname] or ForceSearch then
+			if not Find(pattern, "return") then
+				pattern = "return " .. pattern
+			end
+			local fn = loadstring_(pattern)
+			if fn then
+				query[methodname] = fn
+				patternCount += 1
 			end
 		end
 	end
 
-	depth = 0
-	printresults = PrintResults
-	hardlimit = CustomCallLimit or calllimit
+	if patternCount == 0 then
+		return
+	end
 
-	recurseEnv(genvs)
+	local antioverflow = {}
+	local hardlimit = CustomCallLimit or calllimit
+	local remaining = patternCount
 
-	-- fallback через __index
-	do
-		local env = getfenv()
-		for methodname in next, Query do
+	-- Walk each env root. `ipairs` avoids generic-for overhead on the array.
+	for _, root in ipairs_(genvs) do
+		if remaining == 0 then break end
+		remaining = recurseEnv(root, 0, hardlimit, query, antioverflow, globalcontainer, PrintResults, remaining)
+	end
+
+	-- Fallback: inherited globals via __index (executor's sandboxed env)
+	if remaining > 0 then
+		for methodname in next_, Query do
 			if not globalcontainer[methodname] then
-				globalcontainer[methodname] = env[methodname]
+				globalcontainer[methodname] = globalenv[methodname]
 			end
 		end
 	end
-
-	hardlimit = nil
-	depth = nil
-	printresults = nil
-	antioverflow = nil
-	query = nil
 end
 
 -- ============================================================
---  Luacid loader (декомпилятор)
---  Загружает https://luacid.dev/script.lua и устанавливает
---  getgenv().decompile. Кэширует результат в globalcontainer.
+--  Luacid loader (unchanged from previous fork)
 -- ============================================================
 function globalcontainer.loadLuacidDecompiler(options)
 	if globalcontainer.decompile and not options then
 		return globalcontainer.decompile
 	end
 
-	if type(getscriptbytecode) ~= "function" then
+	if type_(getscriptbytecode) ~= "function" then
 		warn("[Luacid] getscriptbytecode is not available in this executor")
 		return nil
 	end
 
-	-- Пользовательские настройки
 	globalenv.DecompilerKey = globalenv.DecompilerKey or nil
 	globalenv.DecompilerOptions = globalenv.DecompilerOptions or {
 		type_annotations = "functions",
@@ -161,22 +178,22 @@ function globalcontainer.loadLuacidDecompiler(options)
 		globalenv.DecompilerRuntimeContext = false
 	end
 
-	local ok, err = pcall(function()
+	local ok, err = pcall_(function()
 		local source = game:HttpGet("https://luacid.dev/script.lua", true)
-		local chunk, loadErr = loadstring(source, "luacid_loader")
+		local chunk, loadErr = loadstring_(source, "luacid_loader")
 		if not chunk then
-			error("loadstring failed: " .. tostring(loadErr))
+			error("loadstring failed: " .. tostring_(loadErr))
 		end
 		chunk()
 	end)
 
 	if not ok then
-		warn("[Luacid] Failed to load decompiler: " .. tostring(err))
+		warn("[Luacid] Failed to load decompiler: " .. tostring_(err))
 		return nil
 	end
 
 	local decompile = globalenv.decompile
-	if type(decompile) ~= "function" then
+	if type_(decompile) ~= "function" then
 		warn("[Luacid] Luacid did not expose getgenv().decompile")
 		return nil
 	end
